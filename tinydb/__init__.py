@@ -28,6 +28,43 @@ Usage example:
 from .queries import Query, where
 from .storages import Storage, JSONStorage
 from .database import TinyDB
+from .publisher import (
+    PublishDB,
+    PublishResult,
+    LookupResult,
+    AckResult,
+    PublishError,
+    InvalidRequest,
+    EmptyBatch,
+    DuplicateTarget,
+    MissingTarget,
+    PublishConflict,
+    JournalCorrupted,
+    STATUS_COMMITTED,
+    STATUS_ACKED,
+    STATUS_UNCOMMITTED,
+)
 from .version import __version__
 
-__all__ = ('TinyDB', 'Storage', 'JSONStorage', 'Query', 'where')
+__all__ = (
+    'TinyDB',
+    'Storage',
+    'JSONStorage',
+    'Query',
+    'where',
+    # Optional idempotent publishing interface (see tinydb.publisher).
+    'PublishDB',
+    'PublishResult',
+    'LookupResult',
+    'AckResult',
+    'PublishError',
+    'InvalidRequest',
+    'EmptyBatch',
+    'DuplicateTarget',
+    'MissingTarget',
+    'PublishConflict',
+    'JournalCorrupted',
+    'STATUS_COMMITTED',
+    'STATUS_ACKED',
+    'STATUS_UNCOMMITTED',
+)
