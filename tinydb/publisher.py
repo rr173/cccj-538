@@ -21,6 +21,12 @@ Features:
 - Point-in-time read :meth:`snapshots <PublishDB.snapshot>` backed by
   :class:`~tinydb.storages.MemoryStorage`, usable with ordinary TinyDB
   table queries.
+- Durable, resumable, version-pinned pagination via
+  :meth:`open_page_task <PublishDB.open_page_task>` and
+  :meth:`read_page <PublishDB.read_page>`.  Tasks select strict integer
+  field values in an inclusive range, order by ``(field, doc_id)``, return
+  reusable signed page credentials, survive restart/compaction, and can be
+  closed durably.
 - Online :meth:`compaction <PublishDB.compact>` that reclaims space taken
   by acknowledged receipts and superseded journal data while snapshots and
   publishers keep working.
@@ -44,12 +50,14 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import struct
 import threading
 import zlib
-from typing import Any, Iterable, NamedTuple, Optional
+from typing import Any, Iterable, Iterator, NamedTuple, Optional, TypeGuard
 
 from .backup import BackupIdentityMismatch, BackupStore
 from .database import TinyDB
@@ -67,6 +75,13 @@ __all__ = (
     'MissingTarget',
     'PublishConflict',
     'JournalCorrupted',
+    'PageTaskError',
+    'InvalidPageTask',
+    'PageCredentialError',
+    'PageTaskClosedError',
+    'PageDocument',
+    'PageTask',
+    'Page',
     'STATUS_COMMITTED',
     'STATUS_ACKED',
     'STATUS_UNCOMMITTED',
@@ -88,9 +103,12 @@ _FRAME_FIXED = _HEADER.size + _CRC.size
 _REC_PUBLISH = 1
 _REC_ACK = 2
 _REC_CHECKPOINT = 3
+_REC_PAGE_OPEN = 4
+_REC_PAGE_CLOSE = 5
 
 _COMPACT_SUFFIX = '.compact.tmp'
 _SIDECAR_SUFFIX = '.backup.json'
+_PAGE_CRED_PREFIX = 'TDPG1'
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +193,148 @@ class AckResult(NamedTuple):
     watermark: int
 
 
+class PageTaskError(PublishError):
+    """Base class for resumable pagination task errors."""
+
+
+class InvalidPageTask(InvalidRequest, PageTaskError):
+    """A pagination task specification or credential argument is invalid."""
+
+
+class PageCredentialError(PageTaskError):
+    """A pagination credential is unknown, malformed, or not for this library."""
+
+
+class PageTaskClosedError(PageTaskError):
+    """A pagination task has already been closed."""
+
+    def __init__(self, task_id: str):
+        super().__init__(f'pagination task {task_id!r} is closed')
+        self.task_id = task_id
+
+
+class PageDocument(NamedTuple):
+    """One document delivered by a pagination page."""
+
+    #: Numeric TinyDB document ID.
+    doc_id: int
+    #: A deep-copied, complete JSON document.
+    document: Any
+
+    @property
+    def id(self) -> int:
+        """Alias for :attr:`doc_id`."""
+        return self.doc_id
+
+    @property
+    def doc(self) -> Any:
+        """Alias for :attr:`document`."""
+        return self.document
+
+
+class PageTask(NamedTuple):
+    """A durable, version-pinned pagination task returned by ``open_page_task``."""
+
+    #: Saveable, signed credential for page zero and this task.
+    credential: str
+    #: Fixed complete committed version captured while opening the task.
+    version: int
+    #: Random durable task identifier.
+    task_id: str
+    #: Selected table name.
+    table: str
+    #: Exact top-level sort/filter field name.
+    field: str
+    #: Inclusive lower bound for integer field values.
+    low: int
+    #: Inclusive upper bound for integer field values.
+    high: int
+    #: Maximum number of documents per page.
+    page_size: int
+    #: Number of matching documents in the pinned version.
+    total_documents: int
+    #: Number of readable pages (an empty result still has one empty page).
+    total_pages: int
+
+    @property
+    def id(self) -> str:
+        """Alias for :attr:`task_id`."""
+        return self.task_id
+
+    @property
+    def token(self) -> str:
+        """Alias for :attr:`credential`."""
+        return self.credential
+
+
+class Page(NamedTuple):
+    """One immutable page of a version-pinned pagination task."""
+
+    #: Task identifier.
+    task_id: str
+    #: Pinned library version.
+    version: int
+    #: Zero-based page number.
+    page_number: int
+    #: Configured page size.
+    page_size: int
+    #: Total matching documents in the pinned view.
+    total_documents: int
+    #: Total number of readable pages.
+    total_pages: int
+    #: Documents on this page, in the required deterministic order.
+    documents: tuple[PageDocument, ...]
+    #: Credential for the next page, or ``None`` on the final page.
+    next_credential: Optional[str]
+    #: Credential used to read this page (useful for retrying the same page).
+    credential: str = ''
+
+    @property
+    def page(self) -> int:
+        """Alias for :attr:`page_number`."""
+        return self.page_number
+
+    @property
+    def items(self) -> tuple[PageDocument, ...]:
+        """Alias for :attr:`documents`."""
+        return self.documents
+
+    @property
+    def docs(self) -> tuple[PageDocument, ...]:
+        """Alias for :attr:`documents`."""
+        return self.documents
+
+    @property
+    def records(self) -> tuple[PageDocument, ...]:
+        """Alias for :attr:`documents`."""
+        return self.documents
+
+    @property
+    def rows(self) -> tuple[PageDocument, ...]:
+        """Alias for :attr:`documents`."""
+        return self.documents
+
+    @property
+    def next_token(self) -> Optional[str]:
+        """Alias for :attr:`next_credential`."""
+        return self.next_credential
+
+    @property
+    def next(self) -> Optional[str]:
+        """Short alias for :attr:`next_credential`."""
+        return self.next_credential
+
+    @property
+    def next_page_credential(self) -> Optional[str]:
+        """Alias for :attr:`next_credential`."""
+        return self.next_credential
+
+    @property
+    def has_next(self) -> bool:
+        """Whether another page credential was returned."""
+        return self.next_credential is not None
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -191,7 +351,7 @@ def _write_all(fd: int, blob: bytes) -> None:
         written += chunk
 
 
-def _is_positive_int(value: Any) -> bool:
+def _is_positive_int(value: Any) -> TypeGuard[int]:
     # ``bool`` is a subclass of ``int``; reject it explicitly.
     return isinstance(value, int) and not isinstance(value, bool) \
         and value > 0
@@ -203,6 +363,90 @@ def _canonical_digest(items: list[list[Any]]) -> str:
         items, sort_keys=True, separators=(',', ':'), ensure_ascii=False
     )
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _is_strict_int(value: Any) -> TypeGuard[int]:
+    """Return true for real JSON integers; ``bool`` is explicitly excluded."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+class _PageTaskState:
+    """Mutable in-memory representation of one durable pagination task."""
+
+    __slots__ = (
+        'id', 'lib_id', 'table', 'field', 'low', 'high', 'page_size',
+        'version', 'secret', 'keys', 'closed',
+    )
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        lib_id: str,
+        table: str,
+        field: str,
+        low: int,
+        high: int,
+        page_size: int,
+        version: int,
+        secret: str,
+        keys: list[list[int]],
+        closed: bool = False,
+    ) -> None:
+        self.id = task_id
+        self.lib_id = lib_id
+        self.table = table
+        self.field = field
+        self.low = low
+        self.high = high
+        self.page_size = page_size
+        self.version = version
+        self.secret = secret
+        # Each entry is [field_value, numeric_doc_id], already sorted.
+        self.keys = keys
+        self.closed = closed
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            'id': self.id,
+            'lib': self.lib_id,
+            't': self.table,
+            'f': self.field,
+            'lo': self.low,
+            'hi': self.high,
+            'ps': self.page_size,
+            'v': self.version,
+            'secret': self.secret,
+            'keys': self.keys,
+            'closed': self.closed,
+        }
+
+    @classmethod
+    def from_record(cls, record: Any) -> '_PageTaskState':
+        if not isinstance(record, dict):
+            raise JournalCorrupted('malformed pagination task record')
+        try:
+            keys = [
+                [int(key[0]), int(key[1])]
+                for key in record['keys']
+            ]
+            return cls(
+                task_id=str(record['id']),
+                lib_id=str(record['lib']),
+                table=str(record['t']),
+                field=str(record['f']),
+                low=int(record['lo']),
+                high=int(record['hi']),
+                page_size=int(record['ps']),
+                version=int(record['v']),
+                secret=str(record['secret']),
+                keys=keys,
+                closed=bool(record.get('closed', False)),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise JournalCorrupted(
+                f'malformed pagination task record: {exc}'
+            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +509,15 @@ class PublishDB:
         # station -> acknowledgment upper bound
         self._acks: dict[str, int] = {}
         self._version = 0
+
+        # Resumable, version-pinned pagination tasks.
+        self._page_tasks: dict[str, _PageTaskState] = {}
+        # (table, doc_id) -> {publish_version_at_which_next_update_happened:
+        #                     document value immediately before that update}
+        self._page_rollback: dict[
+            tuple[str, int], dict[int, Any]
+        ] = {}
+        self._page_library_id: Optional[str] = None
 
         # Versioned backup integration. The sidecar next to the journal
         # durably remembers the source identity and how far compaction may
@@ -369,8 +622,18 @@ class PublishDB:
                 'd': digest,
                 'i': norm,
             }
+            # Pagination tasks pin older committed versions.  When an open
+            # task exists, preserve the replaced pre-images in the same atomic
+            # publish frame.  The compact checkpoint consolidates these small
+            # version boundaries and only the changed documents ever need
+            # this extra history.
+            rollback = self._capture_page_rollback(norm)
+            if rollback:
+                record['r'] = rollback
+
             # The durable append is the single commit point.
             self._append(_REC_PUBLISH, record)
+            self._remember_page_rollbacks(new_version, rollback)
 
             for table, doc_id, value in norm:
                 self._data[table][doc_id] = value
@@ -446,10 +709,12 @@ class PublishDB:
             # TinyDB expects a storage *class* and instantiates it itself;
             # inject the frozen copy into the resulting MemoryStorage.
             db = TinyDB(storage=MemoryStorage)
+            storage = db.storage
+            assert isinstance(storage, MemoryStorage)
             # Deep copy so later publishes cannot mutate the snapshot, and
             # stringify document IDs to match the JSONStorage on-disk
             # convention that TinyDB tables expect.
-            db.storage.memory = {
+            storage.memory = {
                 table: {
                     str(doc_id): copy.deepcopy(value)
                     for doc_id, value in documents.items()
@@ -457,6 +722,533 @@ class PublishDB:
                 for table, documents in self._data.items()
             }
             return db
+
+    # -- resumable pagination ---------------------------------------------
+
+    def open_page_task(
+        self,
+        table: Optional[str] = None,
+        field: Optional[str] = None,
+        low: Optional[int] = None,
+        high: Optional[int] = None,
+        page_size: Optional[int] = None,
+        *,
+        table_name: Optional[str] = None,
+        field_name: Optional[str] = None,
+        min_value: Optional[int] = None,
+        max_value: Optional[int] = None,
+        range_low: Optional[int] = None,
+        range_high: Optional[int] = None,
+        lower: Optional[int] = None,
+        upper: Optional[int] = None,
+        minimum: Optional[int] = None,
+        maximum: Optional[int] = None,
+        lo: Optional[int] = None,
+        hi: Optional[int] = None,
+        min: Optional[int] = None,
+        max: Optional[int] = None,
+        size: Optional[int] = None,
+        **_extra_kwargs: Any,
+    ) -> PageTask:
+        """
+        Open a durable, version-pinned pagination task.
+
+        The canonical call is::
+
+            task = db.open_page_task(table, field, low, high, page_size)
+
+        The task selects documents in ``table`` whose exact top-level
+        ``field`` value is a real JSON integer (booleans are not integers)
+        in the inclusive range ``[low, high]``.  Results are ordered by
+        ``(field_value, numeric_doc_id)``.  The returned :class:`PageTask`
+        contains a saveable signed credential for page zero and the fixed
+        committed library version captured by the opening call.
+
+        Common keyword spellings (``min_value``/``max_value``,
+        ``range_low``/``range_high``, ``size``, etc.) are accepted as
+        compatibility aliases for the canonical parameters.
+
+        The task specification and its sorted key index are durably recorded
+        before the credential is returned.  The credential remains valid
+        after closing and reopening this same library, and every page token is
+        deterministic and reusable, so retrying a page returns identical
+        documents and the same next credential.
+        """
+        if _extra_kwargs:
+            raise InvalidPageTask(
+                f'unsupported open_page_task keyword(s): '
+                f'{sorted(_extra_kwargs)!r}'
+            )
+        if table is None:
+            table = table_name
+        if field is None:
+            field = field_name
+        if low is None:
+            for candidate in (
+                min_value, range_low, lower, minimum, lo, min
+            ):
+                if candidate is not None:
+                    low = candidate
+                    break
+        if high is None:
+            for candidate in (
+                max_value, range_high, upper, maximum, hi, max
+            ):
+                if candidate is not None:
+                    high = candidate
+                    break
+        if page_size is None:
+            page_size = size
+
+        with self._lock:
+            self._check_open()
+            if not isinstance(table, str) or not table:
+                raise InvalidPageTask(
+                    'table must be a non-empty string, got {!r}'.format(table)
+                )
+            if not isinstance(field, str) or not field:
+                raise InvalidPageTask(
+                    'field must be a non-empty top-level field name, '
+                    'got {!r}'.format(field)
+                )
+            if not _is_strict_int(low):
+                raise InvalidPageTask(
+                    f'range low must be an integer, got {low!r}'
+                )
+            if not _is_strict_int(high):
+                raise InvalidPageTask(
+                    f'range high must be an integer, got {high!r}'
+                )
+            if low > high:
+                raise InvalidPageTask(
+                    f'range must be inclusive and ordered: {low!r} > {high!r}'
+                )
+            if not _is_positive_int(page_size):
+                raise InvalidPageTask(
+                    'page_size must be a positive integer, '
+                    f'got {page_size!r}'
+                )
+
+            version = self._version
+            keys = self._build_page_keys(table, field, low, high)
+
+            lib_id = self._page_library_id or secrets.token_hex(16)
+            task_id = 'pt_' + secrets.token_hex(12)
+            task_secret = secrets.token_hex(32)
+            state = _PageTaskState(
+                task_id=task_id,
+                lib_id=lib_id,
+                table=table,
+                field=field,
+                low=low,
+                high=high,
+                page_size=page_size,
+                version=version,
+                secret=task_secret,
+                keys=keys,
+            )
+            # The frame is fsynced by ``_append``; only then is the task
+            # visible in this process and its credential handed to caller.
+            self._append(_REC_PAGE_OPEN, state.to_record())
+            self._page_library_id = lib_id
+            self._page_tasks[task_id] = state
+
+            # Persist a self-contained checkpoint that includes this pin.
+            # This makes a freshly opened task resumable after an immediate
+            # process kill even if the original import JSON has been moved
+            # away and no later manual compaction has run.  The checkpoint is
+            # atomic and the lock is reentrant, so this is just the normal
+            # compaction path with pagination state included.
+            self.compact()
+
+            credential = self._make_page_credential(state, 0)
+            total = len(keys)
+            total_pages = self._page_count(total, page_size)
+            return PageTask(
+                credential=credential,
+                version=version,
+                task_id=task_id,
+                table=table,
+                field=field,
+                low=low,
+                high=high,
+                page_size=page_size,
+                total_documents=total,
+                total_pages=total_pages,
+            )
+
+    #: Convenience aliases for callers that prefer this vocabulary.
+    open_pagination_task = open_page_task
+    open_paginated_task = open_page_task
+    open_paging_task = open_page_task
+    create_page_task = open_page_task
+    open_page_query = open_page_task
+    open_page = open_page_task
+    open_task = open_page_task
+
+    def read_page(
+        self,
+        credential: Any = None,
+        *,
+        token: Any = None,
+        page_credential: Any = None,
+    ) -> Page:
+        """
+        Read one deterministic page using a task or page credential.
+
+        A credential returned by :meth:`open_page_task` reads page zero.  A
+        ``next_credential`` from a :class:`Page` reads that exact later page.
+        Reusing any credential repeats the same page and returns the same
+        next credential.  Credentials are bound to the durable library id and
+        task secret.  ``token`` and ``page_credential`` are accepted as
+        keyword aliases for ``credential``.
+        """
+        if credential is None:
+            credential = token if token is not None else page_credential
+        with self._lock:
+            self._check_open()
+            state, page_number, current_credential = (
+                self._resolve_page_credential(credential)
+            )
+            total = len(state.keys)
+            total_pages = self._page_count(total, state.page_size)
+            start = page_number * state.page_size
+            end = min(start + state.page_size, total)
+
+            documents: list[PageDocument] = []
+            for sort_value, doc_id in state.keys[start:end]:
+                value = self._resolve_pinned_document(
+                    state.table, doc_id, state.version
+                )
+                documents.append(
+                    PageDocument(
+                        doc_id=doc_id,
+                        document=copy.deepcopy(value),
+                    )
+                )
+
+            next_page = page_number + 1
+            next_credential: Optional[str] = None
+            if end < total:
+                next_credential = self._make_page_credential(
+                    state, next_page
+                )
+
+            return Page(
+                task_id=state.id,
+                version=state.version,
+                page_number=page_number,
+                page_size=state.page_size,
+                total_documents=total,
+                total_pages=total_pages,
+                documents=tuple(documents),
+                next_credential=next_credential,
+                credential=current_credential,
+            )
+
+    fetch_page = read_page
+    get_page = read_page
+    read_pagination_page = read_page
+    read_paginated_page = read_page
+    read_paging_page = read_page
+
+    def iter_pages(self, credential: Any) -> Iterator[Page]:
+        """Yield every page of a task starting from a task/page credential."""
+        current: Any = credential
+        while current is not None:
+            page = self.read_page(current)
+            yield page
+            current = page.next_credential
+
+    def close_page_task(
+        self,
+        credential: Any = None,
+        *,
+        token: Any = None,
+        task_credential: Any = None,
+    ) -> None:
+        """
+        Durably close a pagination task.
+
+        Closing is idempotent for the same already-closed task handle in this
+        process.  After the confirmed close, any page credential for the task
+        raises :class:`PageTaskClosedError` (or :class:`PageCredentialError`
+        after a compaction has removed the tombstone).  Compaction may then
+        release the task index and any history retained only for it.
+        """
+        if credential is None:
+            credential = token if token is not None else task_credential
+        with self._lock:
+            self._check_open()
+            state, _page, _credential = self._resolve_page_credential(
+                credential, allow_closed=True
+            )
+            if state.closed:
+                return
+            self._append(_REC_PAGE_CLOSE, {'id': state.id})
+            state.closed = True
+
+    close_page = close_page_task
+    close_task = close_page_task
+    close_pagination_task = close_page_task
+    close_paging_task = close_page_task
+
+    def list_page_tasks(self) -> tuple[PageTask, ...]:
+        """Return metadata for all tasks currently known to this process."""
+        with self._lock:
+            self._check_open()
+            result: list[PageTask] = []
+            for state in self._page_tasks.values():
+                total = len(state.keys)
+                result.append(PageTask(
+                    credential='',  # Credentials are issued per open/page.
+                    version=state.version,
+                    task_id=state.id,
+                    table=state.table,
+                    field=state.field,
+                    low=state.low,
+                    high=state.high,
+                    page_size=state.page_size,
+                    total_documents=total,
+                    total_pages=self._page_count(total, state.page_size),
+                ))
+            return tuple(result)
+
+    # -- pagination internals ---------------------------------------------
+
+    @staticmethod
+    def _page_count(total: int, page_size: int) -> int:
+        # An empty selection still has one empty page so the initial task
+        # credential always has a well-defined first read.
+        return max(1, (total + page_size - 1) // page_size)
+
+    def _build_page_keys(
+        self, table: str, field: str, low: int, high: int
+    ) -> list[list[int]]:
+        # Called with the database lock held.
+        documents = self._data.get(table, {})
+        keys: list[list[int]] = []
+        for doc_id, document in documents.items():
+            if not isinstance(document, dict):
+                continue
+            value = document.get(field)
+            # ``bool`` is an ``int`` subclass but is explicitly not an
+            # integer calibration value.
+            if not _is_strict_int(value):
+                continue
+            if low <= value <= high:
+                keys.append([value, int(doc_id)])
+        keys.sort(key=lambda key: (key[0], key[1]))
+        return keys
+
+    def _page_retention_active(self) -> bool:
+        return any(not task.closed for task in self._page_tasks.values())
+
+    def _capture_page_rollback(
+        self, items: list[list[Any]]
+    ) -> list[list[Any]]:
+        if not self._page_retention_active():
+            return []
+        rollback: list[list[Any]] = []
+        for table, doc_id, _value in items:
+            old_value = self._data.get(table, {}).get(doc_id)
+            rollback.append([table, int(doc_id), copy.deepcopy(old_value)])
+        return rollback
+
+    def _remember_page_rollbacks(
+        self, version: int, entries: Optional[list[Any]]
+    ) -> None:
+        if not entries:
+            return
+        for entry in entries:
+            try:
+                table, doc_id, old_value = entry
+                key = (str(table), int(doc_id))
+            except (TypeError, ValueError) as exc:
+                raise JournalCorrupted(
+                    f'malformed page rollback record: {exc}'
+                ) from exc
+            self._page_rollback.setdefault(key, {})[int(version)] = old_value
+
+    def _page_checkpoint_state(self) -> dict[str, Any]:
+        open_tasks = [
+            task for task in self._page_tasks.values() if not task.closed
+        ]
+
+        # Keep only the one rollback boundary that each pinned task needs for
+        # each selected document.  A task resolves a historical version through
+        # the smallest replacement boundary later than its pin; older or
+        # unrelated boundaries are not needed and may be reclaimed now.
+        needed_boundaries: set[tuple[str, int, int]] = set()
+        for task in open_tasks:
+            for _sort_value, doc_id in task.keys:
+                boundaries = self._page_rollback.get((task.table, doc_id))
+                if not boundaries:
+                    continue
+                future = [
+                    boundary for boundary in boundaries
+                    if boundary > task.version
+                ]
+                if future:
+                    needed_boundaries.add(
+                        (task.table, doc_id, min(future))
+                    )
+
+        pruned_rollback: dict[tuple[str, int], dict[int, Any]] = {}
+        for table, doc_id, boundary in needed_boundaries:
+            boundaries = self._page_rollback.get((table, doc_id))
+            if boundaries is not None and boundary in boundaries:
+                pruned_rollback.setdefault((table, doc_id), {})[boundary] = (
+                    boundaries[boundary]
+                )
+        self._page_rollback = pruned_rollback
+
+        rollback = [
+            {'t': table, 'd': doc_id, 'v': version, 'o': value}
+            for (table, doc_id), boundaries in self._page_rollback.items()
+            for version, value in boundaries.items()
+        ]
+        return {
+            'lib': self._page_library_id,
+            'tasks': [task.to_record() for task in open_tasks],
+            'rollback': rollback,
+        }
+
+    def _apply_page_checkpoint(self, page: Any) -> None:
+        self._page_tasks = {}
+        self._page_rollback = {}
+        self._page_library_id = None
+        if not isinstance(page, dict):
+            return
+        lib_id = page.get('lib')
+        if lib_id is not None:
+            self._page_library_id = str(lib_id)
+        for record in page.get('tasks', []):
+            state = _PageTaskState.from_record(record)
+            self._page_tasks[state.id] = state
+        for entry in page.get('rollback', []):
+            if not isinstance(entry, dict):
+                raise JournalCorrupted('malformed page rollback checkpoint')
+            key = (str(entry['t']), int(entry['d']))
+            self._page_rollback.setdefault(key, {})[int(entry['v'])] = (
+                entry.get('o')
+            )
+
+    def _apply_page_open(self, record: Any) -> None:
+        state = _PageTaskState.from_record(record)
+        if self._page_library_id is None:
+            self._page_library_id = state.lib_id
+        elif self._page_library_id != state.lib_id:
+            raise JournalCorrupted(
+                'pagination task belongs to a different library identity'
+            )
+        self._page_tasks[state.id] = state
+
+    def _apply_page_close(self, record: Any) -> None:
+        if not isinstance(record, dict) or 'id' not in record:
+            raise JournalCorrupted('malformed pagination close record')
+        task_id = str(record['id'])
+        state = self._page_tasks.get(task_id)
+        if state is None:
+            raise JournalCorrupted(
+                f'pagination close for unknown task {task_id!r}'
+            )
+        state.closed = True
+
+    @staticmethod
+    def _make_page_credential(state: _PageTaskState, page_number: int) -> str:
+        body = f'{state.lib_id}.{state.id}.{page_number}'
+        signature = hmac.new(
+            state.secret.encode('utf-8'),
+            body.encode('utf-8'),
+            hashlib.sha256,
+        ).hexdigest()
+        return f'{_PAGE_CRED_PREFIX}.{body}.{signature}'
+
+    def _resolve_page_credential(
+        self, credential: Any, *, allow_closed: bool = False
+    ) -> tuple[_PageTaskState, int, str]:
+        if isinstance(credential, PageTask):
+            credential = credential.credential
+        elif hasattr(credential, 'credential'):
+            credential = credential.credential
+        if not isinstance(credential, str):
+            raise PageCredentialError(
+                'pagination credential must be a string or PageTask'
+            )
+
+        parts = credential.split('.')
+        # prefix, library id, task id, page number, signature
+        if len(parts) != 5 or parts[0] != _PAGE_CRED_PREFIX:
+            # Also accept a bare random task id as a local handle.  It is not
+            # the signed page credential produced by the public API.
+            state = self._page_tasks.get(credential)
+            if state is None:
+                raise PageCredentialError(
+                    'malformed or unknown pagination credential'
+                )
+            if state.closed and not allow_closed:
+                raise PageTaskClosedError(state.id)
+            return state, 0, credential
+
+        _prefix, lib_id, task_id, page_text, signature = parts
+        try:
+            page_number = int(page_text)
+        except ValueError as exc:
+            raise PageCredentialError(
+                'pagination credential has an invalid page number'
+            ) from exc
+        if page_number < 0:
+            raise PageCredentialError('pagination page number is negative')
+
+        state = self._page_tasks.get(task_id)
+        if (
+            state is None
+            or state.lib_id != lib_id
+            or self._page_library_id != lib_id
+        ):
+            raise PageCredentialError(
+                'pagination credential is not valid for this library/task'
+            )
+
+        expected_body = f'{lib_id}.{task_id}.{page_number}'
+        expected_signature = hmac.new(
+            state.secret.encode('utf-8'),
+            expected_body.encode('utf-8'),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected_signature):
+            raise PageCredentialError('invalid pagination credential signature')
+
+        if state.closed and not allow_closed:
+            raise PageTaskClosedError(state.id)
+
+        total_pages = self._page_count(len(state.keys), state.page_size)
+        if page_number >= total_pages:
+            raise PageCredentialError(
+                f'page {page_number} is outside task {state.id!r}'
+            )
+        return state, page_number, credential
+
+    def _resolve_pinned_document(
+        self, table: str, doc_id: int, version: int
+    ) -> Any:
+        """
+        Return the document value as it existed at ``version``.
+
+        Rollback boundaries are tagged with the publish version that replaced
+        the value.  A boundary ``k > version`` stores the value immediately
+        before publish ``k``; choosing the smallest such boundary gives the
+        state at the pinned version.  If no later replacement boundary is
+        known, the current committed document already equals the pin.
+        """
+        boundaries = self._page_rollback.get((table, doc_id))
+        if boundaries:
+            future = [boundary for boundary in boundaries if boundary > version]
+            if future:
+                boundary = min(future)
+                return boundaries[boundary]
+        return self._data[table][doc_id]
 
     def compact(self) -> None:
         """
@@ -495,6 +1287,7 @@ class PublishDB:
                     for station, bucket in self._receipts.items()
                 },
                 'acks': dict(self._acks),
+                'page': self._page_checkpoint_state(),
             }
             retained_frames = (
                 self._read_retained_journal_frames(self._backup_watermark)
@@ -905,8 +1698,10 @@ class PublishDB:
     def _append(self, record_type: int, obj: Any) -> None:
         if self._fd is None:
             self._open_journal_for_append()
-        self._write_frame(self._fd, record_type, obj)
-        os.fsync(self._fd)
+        fd = self._fd
+        assert fd is not None
+        self._write_frame(fd, record_type, obj)
+        os.fsync(fd)
 
     def _open_journal_for_append(self) -> None:
         if os.path.exists(self._path) and os.path.getsize(self._path) > 0:
@@ -1026,6 +1821,10 @@ class PublishDB:
             self._apply_publish(record)
         elif record_type == _REC_ACK:
             self._apply_ack(record)
+        elif record_type == _REC_PAGE_OPEN:
+            self._apply_page_open(record)
+        elif record_type == _REC_PAGE_CLOSE:
+            self._apply_page_close(record)
         else:
             raise JournalCorrupted(
                 f'unknown journal record type {record_type!r}'
@@ -1052,6 +1851,7 @@ class PublishDB:
                 station: int(watermark)
                 for station, watermark in record['acks'].items()
             }
+            self._apply_page_checkpoint(record.get('page'))
         except (KeyError, TypeError, ValueError) as exc:
             raise JournalCorrupted(
                 f'malformed checkpoint record: {exc}'
@@ -1073,6 +1873,7 @@ class PublishDB:
             self._data.setdefault(table, {})[int(doc_id)] = value
         self._version = version
         self._receipts.setdefault(station, {})[seq] = (version, digest)
+        self._remember_page_rollbacks(version, record.get('r'))
 
     def _apply_ack(self, record: Any) -> None:
         try:
