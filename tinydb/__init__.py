@@ -44,6 +44,15 @@ from .publisher import (
     STATUS_ACKED,
     STATUS_UNCOMMITTED,
 )
+from .backup import (
+    BackupStore,
+    VersionRange,
+    BackupError,
+    BackupUnavailable,
+    BackupIdentityMismatch,
+    VersionNotRestorable,
+    RestoreFailed,
+)
 from .version import __version__
 
 __all__ = (
@@ -67,4 +76,12 @@ __all__ = (
     'STATUS_COMMITTED',
     'STATUS_ACKED',
     'STATUS_UNCOMMITTED',
+    # Versioned backup/restore interface (see tinydb.backup).
+    'BackupStore',
+    'VersionRange',
+    'BackupError',
+    'BackupUnavailable',
+    'BackupIdentityMismatch',
+    'VersionNotRestorable',
+    'RestoreFailed',
 )

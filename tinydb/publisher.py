@@ -51,6 +51,7 @@ import threading
 import zlib
 from typing import Any, Iterable, NamedTuple, Optional
 
+from .backup import BackupIdentityMismatch, BackupStore
 from .database import TinyDB
 from .storages import MemoryStorage
 
@@ -89,6 +90,7 @@ _REC_ACK = 2
 _REC_CHECKPOINT = 3
 
 _COMPACT_SUFFIX = '.compact.tmp'
+_SIDECAR_SUFFIX = '.backup.json'
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +235,12 @@ class PublishDB:
         tables, document IDs and values seed the database. The file is only
         read, never modified. It is used while the journal has no
         checkpoint; once a checkpoint exists the journal is self-contained.
+    :param backup_dir: Optional dedicated local directory that receives
+        versioned backups via :meth:`backup`. The same directory may be passed
+        again after a restart; a directory already bound to another library
+        is rejected. When the directory is temporarily unwritable, publishes
+        and compaction keep working and the next successful backup fills the
+        whole gap from the last durably covered version.
     """
 
     def __init__(
@@ -240,6 +248,7 @@ class PublishDB:
         journal_path: str | os.PathLike,
         *,
         source_json: Optional[str | os.PathLike] = None,
+        backup_dir: Optional[str | os.PathLike] = None,
     ) -> None:
         self._path = os.fspath(journal_path)
         self._dir = os.path.dirname(os.path.abspath(self._path)) or '.'
@@ -257,9 +266,18 @@ class PublishDB:
         self._acks: dict[str, int] = {}
         self._version = 0
 
+        # Versioned backup integration. The sidecar next to the journal
+        # durably remembers the source identity and how far compaction may
+        # reclaim journal history without outrunning the backup.
+        self._sidecar_path = self._path + _SIDECAR_SUFFIX
+        self._source_id: Optional[str] = None
+        self._backup: Optional[BackupStore] = None
+        self._backup_watermark = 0
+
         os.makedirs(self._dir, exist_ok=True)
         self._cleanup_stale_temps()
         self._replay()
+        self._init_backup(backup_dir)
 
     # -- context manager / lifecycle --------------------------------------
 
@@ -276,6 +294,8 @@ class PublishDB:
                 os.fsync(self._fd)
                 os.close(self._fd)
                 self._fd = None
+            if self._backup is not None:
+                self._backup.close()
             self._closed = True
 
     def _check_open(self) -> None:
@@ -449,6 +469,12 @@ class PublishDB:
         dropped, so their disk space is released or reusable. Open
         snapshots are pure in-memory copies and keep working; publishes are
         only blocked for the duration of the rename.
+
+        When a versioned backup is attached, every publish frame above the
+        durable backup watermark is copied behind the new checkpoint. This
+        keeps the history needed to fill a backup gap -- including values a
+        document held only briefly -- available even after compaction while
+        the backup directory is unwritable.
         """
         with self._lock:
             self._check_open()
@@ -470,6 +496,11 @@ class PublishDB:
                 },
                 'acks': dict(self._acks),
             }
+            retained_frames = (
+                self._read_retained_journal_frames(self._backup_watermark)
+                if self._backup is not None
+                else []
+            )
 
             tmp_path = '{}.{}{}'.format(
                 self._path, os.getpid(), _COMPACT_SUFFIX
@@ -482,6 +513,8 @@ class PublishDB:
             try:
                 _write_all(tmp_fd, _MAGIC)
                 self._write_frame(tmp_fd, _REC_CHECKPOINT, checkpoint)
+                for record_type, record in retained_frames:
+                    self._write_frame(tmp_fd, record_type, record)
                 os.fsync(tmp_fd)
             except BaseException:
                 os.close(tmp_fd)
@@ -494,6 +527,301 @@ class PublishDB:
             os.replace(tmp_path, self._path)
             self._fsync_dir(self._dir)
             self._reopen_journal_fd()
+
+    def _read_retained_journal_frames(
+        self, watermark: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """
+        Read raw publish frames newer than ``watermark`` from the journal.
+
+        Returns ``(record_type, record)`` pairs ready to re-emit behind a
+        checkpoint. Every publish frame above ``watermark`` is retained;
+        checkpoints and acks in the old file are skipped because the new
+        checkpoint already carries their consolidated state. A torn tail is
+        simply ignored, matching the normal replay rules.
+        """
+        if not os.path.exists(self._path) or \
+                os.path.getsize(self._path) == 0:
+            return []
+        retained: list[tuple[int, dict[str, Any]]] = []
+        with open(self._path, 'rb') as handle:
+            magic = handle.read(_MAGIC_LEN)
+            if magic != _MAGIC:
+                raise JournalCorrupted(
+                    f'journal {self._path!r} has a bad magic header'
+                )
+            while True:
+                header = handle.read(_HEADER.size)
+                if len(header) < _HEADER.size:
+                    break
+                record_type, payload_len = _HEADER.unpack(header)
+                payload = handle.read(payload_len)
+                crc_bytes = handle.read(_CRC.size)
+                if len(payload) < payload_len or \
+                        len(crc_bytes) < _CRC.size:
+                    break
+                (stored_crc,) = _CRC.unpack(crc_bytes)
+                if stored_crc != (
+                    zlib.crc32(header + payload) & 0xFFFFFFFF
+                ):
+                    break
+                record = json.loads(payload.decode('utf-8'))
+                if record_type == _REC_PUBLISH \
+                        and int(record['v']) > watermark:
+                    retained.append((record_type, record))
+                # Ack records never need to survive a checkpoint: the
+                # checkpoint already carries the resulting watermarks.
+        retained.sort(key=lambda pair: int(pair[1]['v']))
+        return retained
+
+    # -- versioned backup --------------------------------------------------
+
+    @property
+    def backup_store(self) -> Optional[BackupStore]:
+        """The attached :class:`~tinydb.backup.BackupStore`, if any."""
+        return self._backup
+
+    def backup_version_range(self) -> Optional[tuple[int, int]]:
+        """
+        Return the inclusive restorable version interval of the backup.
+
+        ``None`` means the backup directory has no confirmed version yet.
+        Raises the same errors as
+        :meth:`~tinydb.backup.BackupStore.version_range` if the directory
+        cannot be read.
+        """
+        if self._backup is None:
+            raise InvalidRequest('no backup directory was attached')
+        interval = self._backup.version_range()
+        if interval is None:
+            return None
+        return interval.low, interval.high
+
+    def restore_version(
+        self,
+        version: int,
+        target_json: str | os.PathLike,
+    ) -> str:
+        """
+        Restore a backed-up version as a new ordinary TinyDB JSON database.
+
+        Thin wrapper around :meth:`~tinydb.backup.BackupStore.restore`; a
+        workstation holding only the backup directory can use BackupStore
+        directly without opening a PublishDB.
+        """
+        if self._backup is None:
+            raise InvalidRequest('no backup directory was attached')
+        return self._backup.restore(version, target_json)
+
+    def backup(self) -> int:
+        """
+        Durably back up every committed version not yet covered.
+
+        The first successful call writes a full-state anchor and returns the
+        starting publish version. Later calls append one delta frame per
+        publish that happened since the previous backup -- including versions
+        never backed up individually, even across compaction or a period in
+        which the backup directory was unwritable -- and return the newest
+        covered version. The returned version is always a complete, committed
+        version of this library observed during the call.
+
+        A failed call (for example an unwritable backup directory) raises and
+        leaves the live database fully usable; retrying later fills the gap.
+        """
+        if self._backup is None:
+            raise InvalidRequest('no backup directory was attached')
+        store = self._backup
+        # The whole commit runs under both locks in a fixed order (store
+        # first, then the database). Holding the database lock across the
+        # object/frame writes keeps a captured gap contiguous: no publish or
+        # compaction can advance the journal in the middle of a backup. Disk
+        # work therefore briefly blocks publishes, but an unwritable disk
+        # fails fast instead of silently replacing the interval with a new
+        # anchor.
+        with store._lock:
+            with self._lock:
+                self._check_open()
+                # A store is only attached after an identity was minted or
+                # loaded, so this is always a concrete id on the backup path.
+                source_id = self._source_id
+                assert source_id is not None
+                current_version = self._version
+                tip = self._read_backup_tip(store)
+
+                if tip is None:
+                    # First backup: anchor the complete current committed
+                    # state. Deep-copy under the lock so concurrent publishes
+                    # cannot mutate values that are being serialized.
+                    state_snapshot = copy.deepcopy(self._data)
+                    covered: int = store.backup_anchor(
+                        source_id, current_version, state_snapshot
+                    )
+                else:
+                    gap = self._journal_publishes_after(tip)
+                    versions = [version for version, _items in gap]
+                    contiguous = (
+                        bool(gap)
+                        and versions[0] == tip + 1
+                        and versions == list(
+                            range(versions[0], versions[-1] + 1)
+                        )
+                        and versions[-1] <= current_version
+                    )
+                    if not gap:
+                        # Nothing new since the last confirmed backup: keep
+                        # the existing interval untouched and report its tip.
+                        covered = tip
+                    elif contiguous:
+                        # The journal still holds the whole contiguous gap,
+                        # even if no new publish happened since the last
+                        # backup: append deltas, never a second anchor, so the
+                        # restorable interval keeps growing.
+                        delta_tip = store.backup_deltas(source_id, gap)
+                        covered = tip if delta_tip is None else delta_tip
+                    else:
+                        # The journal cannot replay the missing gap: anchor a
+                        # fresh full state at the current committed version.
+                        state_snapshot = copy.deepcopy(self._data)
+                        covered = store.backup_anchor(
+                            source_id, current_version, state_snapshot
+                        )
+
+                # Publish the new durable watermark so compaction can reclaim
+                # the now-covered journal history. A failure here only keeps
+                # extra history; the backup itself is already confirmed.
+                self._record_backup_watermark(covered)
+                return covered
+
+    def _init_backup(self, backup_dir: Optional[str | os.PathLike]) -> None:
+        sidecar = self._load_sidecar()
+        if sidecar is not None:
+            self._source_id = str(sidecar.get('id')) or None
+            self._backup_watermark = int(sidecar.get('w', 0))
+        if backup_dir is None:
+            return
+        store = BackupStore(backup_dir)
+        bound_id = store.read_source_id()
+        if self._source_id is None:
+            # A journal without its own sidecar has never owned a backup and
+            # therefore gets a fresh identity. It must not simply adopt the
+            # directory's binding, otherwise a different library could
+            # impersonate the original; the mismatch check below rejects it.
+            self._source_id = BackupStore.new_source_id()
+        if bound_id is not None and bound_id != self._source_id:
+            # The directory is already bound to a different library. Reject
+            # it at attach time so same-numbered versions from this journal
+            # can never enter that backup, even if a backup would have no
+            # new frames to write.
+            raise BackupIdentityMismatch(
+                f'backup store is bound to source {bound_id!r}, but this '
+                f'journal belongs to source {self._source_id!r}'
+            )
+        # Persist the identity next to the journal even before the first
+        # successful backup, so a later reopen keeps the same source id.
+        self._write_sidecar()
+        self._backup = store
+
+    def _load_sidecar(self) -> Optional[dict[str, Any]]:
+        if not os.path.exists(self._sidecar_path):
+            return None
+        try:
+            with open(self._sidecar_path, 'r', encoding='utf-8') as handle:
+                record = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise JournalCorrupted(
+                f'backup sidecar {self._sidecar_path!r} is unreadable: {exc}'
+            ) from exc
+        if not isinstance(record, dict) or 'id' not in record:
+            raise JournalCorrupted(
+                f'malformed backup sidecar {self._sidecar_path!r}'
+            )
+        return record
+
+    def _write_sidecar(self) -> None:
+        record = {'id': self._source_id, 'w': self._backup_watermark}
+        tmp_path = f'{self._sidecar_path}.{os.getpid()}.tmp'
+        try:
+            fd = os.open(
+                tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+            )
+            try:
+                payload = json.dumps(
+                    record, separators=(',', ':'), ensure_ascii=False
+                ).encode('utf-8')
+                _write_all(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, self._sidecar_path)
+            self._fsync_dir(self._dir)
+        except OSError:
+            self._silent_unlink(tmp_path)
+            raise
+
+    def _record_backup_watermark(self, version: int) -> None:
+        if version <= self._backup_watermark:
+            return
+        try:
+            self._backup_watermark = version
+            self._write_sidecar()
+        except OSError:
+            # The backup is durable; retaining extra journal history until
+            # the next successful sidecar write is safe.
+            self._backup_watermark = version
+
+    @staticmethod
+    def _read_backup_tip(store: BackupStore) -> Optional[int]:
+        interval = store.version_range()
+        if interval is None:
+            return None
+        return interval.high
+
+    def _journal_publishes_after(
+        self, version: int
+    ) -> list[tuple[int, list[list[Any]]]]:
+        """
+        Return ``(publish_version, items)`` pairs from the journal whose
+        version is greater than ``version``, in ascending order.
+
+        Checkpoint frames are skipped: compaction copies every publish frame
+        above the backup watermark behind the new checkpoint, so the complete
+        gap is always present as ordinary publish frames regardless of how
+        many checkpoints precede them.
+        """
+        if not os.path.exists(self._path) or \
+                os.path.getsize(self._path) == 0:
+            return []
+        out: list[tuple[int, list[list[Any]]]] = []
+        with open(self._path, 'rb') as handle:
+            magic = handle.read(_MAGIC_LEN)
+            if magic != _MAGIC:
+                raise JournalCorrupted(
+                    f'journal {self._path!r} has a bad magic header'
+                )
+            while True:
+                header = handle.read(_HEADER.size)
+                if len(header) < _HEADER.size:
+                    break
+                record_type, payload_len = _HEADER.unpack(header)
+                payload = handle.read(payload_len)
+                crc_bytes = handle.read(_CRC.size)
+                if len(payload) < payload_len or \
+                        len(crc_bytes) < _CRC.size:
+                    break
+                (stored_crc,) = _CRC.unpack(crc_bytes)
+                if stored_crc != (
+                    zlib.crc32(header + payload) & 0xFFFFFFFF
+                ):
+                    break
+                record = json.loads(payload.decode('utf-8'))
+                if record_type == _REC_PUBLISH:
+                    publish_version = int(record['v'])
+                    if publish_version > version:
+                        out.append((publish_version, record['i']))
+                # Checkpoint and ack frames carry no extra gap information:
+                # the needed publishes are retained as standalone frames.
+        out.sort(key=lambda pair: pair[0])
+        return out
 
     # -- validation / normalization ---------------------------------------
 
