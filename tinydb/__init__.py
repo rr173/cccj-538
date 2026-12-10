@@ -47,6 +47,7 @@ from .publisher import (
     PageDocument,
     PageTask,
     Page,
+    WriteFenced,
     STATUS_COMMITTED,
     STATUS_ACKED,
     STATUS_UNCOMMITTED,
@@ -60,7 +61,63 @@ from .backup import (
     VersionNotRestorable,
     RestoreFailed,
 )
+from .migration import (
+    MigrationError,
+    MigrationTransportError,
+    MigrationSessionError,
+    MigrationVerificationError,
+    MigrationCutoverError,
+    UnknownMigrationSession,
+    RateLimiter,
+    parse_bandwidth,
+    Bootstrap,
+    EventBatch,
+    CutoverResult,
+    MigrationReport,
+    MigrationSession,
+    MigrationSessionRegistry,
+    MigrationSource,
+    LocalMigrationSource,
+    HttpMigrationSource,
+    MigrationJob,
+    MigrationManager,
+    online_migrate,
+    migrate,
+    migrate_database,
+    Migrator,
+    OnlineMigration,
+)
 from .version import __version__
+
+# The HTTP/multi-station service layer (tinydb.service) is imported lazily so
+# that ``python -m tinydb.service`` executes its ``__main__`` entry point
+# without runpy's "module already imported" warning, while
+# ``from tinydb import PublishHub`` still works through module __getattr__.
+_SERVICE_EXPORTS = {
+    'UnknownSite': ('tinydb.service', 'UnknownSite'),
+    'ServiceError': ('tinydb.service', 'ServiceError'),
+    'PublishHub': ('tinydb.service', 'PublishHub'),
+    'ServiceConfig': ('tinydb.service', 'ServiceConfig'),
+    'PublishHTTPServer': ('tinydb.service', 'PublishHTTPServer'),
+    'StationClient': ('tinydb.service', 'StationClient'),
+    'create_server': ('tinydb.service', 'create_server'),
+    'service_main': ('tinydb.service', 'main'),
+}
+
+
+def __getattr__(name: str):
+    if name in _SERVICE_EXPORTS:
+        import importlib
+        module_name, attr = _SERVICE_EXPORTS[name]
+        module = importlib.import_module(module_name)
+        value = getattr(module, attr)
+        globals()[name] = value
+        return value
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SERVICE_EXPORTS))
 
 __all__ = (
     'TinyDB',
@@ -87,6 +144,7 @@ __all__ = (
     'PageDocument',
     'PageTask',
     'Page',
+    'WriteFenced',
     'STATUS_COMMITTED',
     'STATUS_ACKED',
     'STATUS_UNCOMMITTED',
@@ -98,4 +156,38 @@ __all__ = (
     'BackupIdentityMismatch',
     'VersionNotRestorable',
     'RestoreFailed',
+    # Online site migration and the multi-station service (tinydb.migration,
+    # tinydb.service).
+    'MigrationError',
+    'MigrationTransportError',
+    'MigrationSessionError',
+    'MigrationVerificationError',
+    'MigrationCutoverError',
+    'UnknownMigrationSession',
+    'RateLimiter',
+    'parse_bandwidth',
+    'Bootstrap',
+    'EventBatch',
+    'CutoverResult',
+    'MigrationReport',
+    'MigrationSession',
+    'MigrationSessionRegistry',
+    'MigrationSource',
+    'LocalMigrationSource',
+    'HttpMigrationSource',
+    'MigrationJob',
+    'MigrationManager',
+    'online_migrate',
+    'migrate',
+    'migrate_database',
+    'Migrator',
+    'OnlineMigration',
+    'UnknownSite',
+    'ServiceError',
+    'PublishHub',
+    'ServiceConfig',
+    'PublishHTTPServer',
+    'StationClient',
+    'create_server',
+    'service_main',
 )

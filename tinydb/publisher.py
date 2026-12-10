@@ -57,7 +57,7 @@ import secrets
 import struct
 import threading
 import zlib
-from typing import Any, Iterable, Iterator, NamedTuple, Optional, TypeGuard
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, TypeGuard
 
 from .backup import BackupIdentityMismatch, BackupStore
 from .database import TinyDB
@@ -82,6 +82,7 @@ __all__ = (
     'PageDocument',
     'PageTask',
     'Page',
+    'WriteFenced',
     'STATUS_COMMITTED',
     'STATUS_ACKED',
     'STATUS_UNCOMMITTED',
@@ -165,6 +166,24 @@ class PublishConflict(PublishError):
 
 class JournalCorrupted(PublishError):
     """The journal content is structurally invalid (not just torn)."""
+
+
+class WriteFenced(PublishError):
+    """
+    The database is fenced by an in-progress migration cutover.
+
+    Once a source library reaches its migration barrier it rejects new
+    publishes and acknowledgments with this error so that every committed
+    request is already included in the replicated final state.  Callers
+    should retry the same idempotent request against the new endpoint after
+    the access configuration has been reloaded.  Reads and receipt lookups
+    keep working on the frozen source.
+    """
+
+    def __init__(self, reason: str = 'write fence is active') -> None:
+        super().__init__(f'PublishDB writes are fenced: {reason}')
+        self.reason = reason
+        self.retryable = True
 
 
 class PublishResult(NamedTuple):
@@ -519,6 +538,17 @@ class PublishDB:
         ] = {}
         self._page_library_id: Optional[str] = None
 
+        # Monotonic ordinal of state-changing journal events.  Every
+        # operation frame carries its ordinal as ``e``; migration replication
+        # uses it as a gap-free cursor.  Checkpoints carry the ordinal of the
+        # last event they consolidate as ``ev``.
+        self._event_seq = 0
+        # Listeners invoked as ``listener(record_type, record)`` after a frame
+        # has been fsynced.  Used by online migration sessions.
+        self._append_listeners: list[Callable[[int, dict[str, Any]], None]] = []
+        # When not ``None``, mutating calls raise :class:`WriteFenced`.
+        self._write_fence: Optional[str] = None
+
         # Versioned backup integration. The sidecar next to the journal
         # durably remembers the source identity and how far compaction may
         # reclaim journal history without outrunning the backup.
@@ -592,6 +622,8 @@ class PublishDB:
         """
         with self._lock:
             self._check_open()
+            if self._write_fence is not None:
+                raise WriteFenced(self._write_fence)
             station = self._check_station(station)
             seq = self._check_seq(seq)
             norm = self._normalize_items(items)
@@ -677,6 +709,8 @@ class PublishDB:
         """
         with self._lock:
             self._check_open()
+            if self._write_fence is not None:
+                raise WriteFenced(self._write_fence)
             station = self._check_station(station)
             upper = self._check_seq(upper)
 
@@ -1270,25 +1304,7 @@ class PublishDB:
         """
         with self._lock:
             self._check_open()
-            checkpoint = {
-                'v': self._version,
-                'data': {
-                    table: {
-                        str(doc_id): value
-                        for doc_id, value in documents.items()
-                    }
-                    for table, documents in self._data.items()
-                },
-                'recv': {
-                    station: {
-                        str(seq): [version, digest]
-                        for seq, (version, digest) in bucket.items()
-                    }
-                    for station, bucket in self._receipts.items()
-                },
-                'acks': dict(self._acks),
-                'page': self._page_checkpoint_state(),
-            }
+            checkpoint = self._build_checkpoint()
             retained_frames = (
                 self._read_retained_journal_frames(self._backup_watermark)
                 if self._backup is not None
@@ -1366,6 +1382,173 @@ class PublishDB:
                 # checkpoint already carries the resulting watermarks.
         retained.sort(key=lambda pair: int(pair[1]['v']))
         return retained
+
+    # -- online migration hooks -------------------------------------------
+
+    @property
+    def event_seq(self) -> int:
+        """Monotonic ordinal of the last state-changing journal event."""
+        with self._lock:
+            return self._event_seq
+
+    @property
+    def write_fenced(self) -> Optional[str]:
+        """The active migration-cutover fence reason, or ``None``."""
+        with self._lock:
+            return self._write_fence
+
+    def add_append_listener(
+        self, listener: Callable[[int, dict[str, Any]], None]
+    ) -> None:
+        """
+        Register a callback invoked after every durable operation frame.
+
+        The listener runs while the database lock is held, immediately after
+        the frame has been fsynced.  Migration sessions use it to build a
+        gap-free ordered tail without polling the physical journal.
+        """
+        self._append_listeners.append(listener)
+
+    def remove_append_listener(
+        self, listener: Callable[[int, dict[str, Any]], None]
+    ) -> None:
+        try:
+            self._append_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    def fence_writes(self, reason: str = 'migration cutover') -> None:
+        """Reject all future publish/acknowledge calls until unfenced."""
+        with self._lock:
+            self._write_fence = reason
+
+    def unfence_writes(self) -> None:
+        """Clear a write fence (used when a cutover is cancelled)."""
+        with self._lock:
+            self._write_fence = None
+
+    def _build_checkpoint(self) -> dict[str, Any]:
+        """
+        Build the self-contained checkpoint record of the current state.
+
+        The caller must hold :attr:`_lock` (or be the single-threaded
+        constructor replay path).  The shape is identical to the checkpoint
+        frame written by :meth:`compact` and is also the bootstrap payload
+        streamed to an online migration target.
+        """
+        return {
+            'v': self._version,
+            'ev': self._event_seq,
+            'data': {
+                table: {
+                    str(doc_id): value
+                    for doc_id, value in documents.items()
+                }
+                for table, documents in self._data.items()
+            },
+            'recv': {
+                station: {
+                    str(seq): [version, digest]
+                    for seq, (version, digest) in bucket.items()
+                }
+                for station, bucket in self._receipts.items()
+            },
+            'acks': dict(self._acks),
+            'page': self._page_checkpoint_state(),
+        }
+
+    def checkpoint_record(self) -> dict[str, Any]:
+        """Return a fresh checkpoint record of the current committed state."""
+        with self._lock:
+            self._check_open()
+            return self._build_checkpoint()
+
+    def install_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """
+        Initialize this (fresh, empty) journal from a migration checkpoint.
+
+        The checkpoint is written as the first frame of the journal and the
+        consolidated state is loaded into memory, so the resulting
+        :class:`PublishDB` is an independent, durable replica of the source
+        site and its own later appends continue the same version history.
+        """
+        with self._lock:
+            self._check_open()
+            if self._fd is not None or self._version != 0 \
+                    or self._data or self._receipts or self._acks:
+                raise PublishError(
+                    'cannot install a migration checkpoint into a '
+                    'non-empty PublishDB'
+                )
+            if os.path.exists(self._path) and os.path.getsize(self._path) > 0:
+                raise PublishError(
+                    f'journal {self._path!r} already contains frames; '
+                    'migration targets must use a fresh journal path'
+                )
+            record = dict(checkpoint)
+            record.setdefault('ev', 0)
+            fd = os.open(
+                self._path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            try:
+                _write_all(fd, _MAGIC)
+                self._write_frame(fd, _REC_CHECKPOINT, record)
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                self._silent_unlink(self._path)
+                raise
+            os.close(fd)
+            self._fd = None
+            self._open_journal_for_append()
+            self._apply_checkpoint(record)
+
+    def apply_replicated_event(
+        self, record_type: int, record: dict[str, Any]
+    ) -> None:
+        """
+        Durably append one replicated source event and apply it locally.
+
+        The source event ordinal ``e`` is preserved so the replica's journal
+        carries the same ordered event identity; the commit (append + fsync)
+        happens before the in-memory state is updated, matching the normal
+        commit rule.
+        """
+        with self._lock:
+            self._check_open()
+            self._append(record_type, record)
+            self._apply_record(record_type, record, True)
+
+    def state_digest(self) -> str:
+        """
+        Stable SHA-256 digest of the committed site state.
+
+        Covers the library version, all document data, every unacknowledged
+        receipt (version + content digest) and the per-workstation ack
+        watermarks.  Used by migration cutover verification to prove source
+        and target converge exactly.
+        """
+        with self._lock:
+            canonical = json.dumps(
+                {
+                    'v': self._version,
+                    'data': self._data,
+                    'recv': {
+                        station: {
+                            str(seq): [version, digest]
+                            for seq, (version, digest) in bucket.items()
+                        }
+                        for station, bucket in self._receipts.items()
+                    },
+                    'acks': dict(self._acks),
+                },
+                sort_keys=True,
+                separators=(',', ':'),
+                ensure_ascii=False,
+            ).encode('utf-8')
+            return hashlib.sha256(canonical).hexdigest()
 
     # -- versioned backup --------------------------------------------------
 
@@ -1700,8 +1883,20 @@ class PublishDB:
             self._open_journal_for_append()
         fd = self._fd
         assert fd is not None
+        if isinstance(obj, dict) and 'e' in obj:
+            # Replicated events keep the source ordinal.
+            try:
+                self._event_seq = max(self._event_seq, int(obj['e']))
+            except (TypeError, ValueError):
+                pass
+        else:
+            self._event_seq += 1
+            if isinstance(obj, dict):
+                obj['e'] = self._event_seq
         self._write_frame(fd, record_type, obj)
         os.fsync(fd)
+        for listener in list(self._append_listeners):
+            listener(record_type, obj)
 
     def _open_journal_for_append(self) -> None:
         if os.path.exists(self._path) and os.path.getsize(self._path) > 0:
@@ -1829,10 +2024,20 @@ class PublishDB:
             raise JournalCorrupted(
                 f'unknown journal record type {record_type!r}'
             )
+        if isinstance(record, dict) and record.get('e') is not None:
+            try:
+                self._event_seq = max(
+                    self._event_seq, int(record['e'])
+                )
+            except (TypeError, ValueError):
+                pass
 
     def _apply_checkpoint(self, record: Any) -> None:
         try:
             self._version = int(record['v'])
+            self._event_seq = max(
+                self._event_seq, int(record.get('ev', 0) or 0)
+            )
             self._data = {
                 table: {
                     int(doc_id): value

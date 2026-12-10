@@ -1,0 +1,8 @@
+{
+  "base_url": "http://west:8080",
+  "sites": {
+    "east": "http://west:8080",
+    "west": "http://west:8080"
+  },
+  "note": "Reloaded access configuration: both stations use the shared West entry with their original site ids."
+}

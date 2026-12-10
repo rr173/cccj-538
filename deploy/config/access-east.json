@@ -1,0 +1,4 @@
+{
+  "base_url": "http://east:8080",
+  "note": "Initial East client endpoint. After the migration report and stopping the east container, replace this file's content with access-east-after.json; load_client watches mtime and atomically switches its base URL."
+}

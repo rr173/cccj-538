@@ -1,0 +1,9 @@
+{
+  "base_url": "http://west:8080",
+  "sites": {
+    "east": "http://west:8080",
+    "west": "http://west:8080"
+  },
+  "updated_at": "2026-12-10T00:00:00Z",
+  "note": "Reload this file (or the client's reload-file watcher) after the East cutover and stopping the old East container. Both stations keep their original site ids and use the same shared West address."
+}

@@ -1,0 +1,137 @@
+# Field topology for the East -> West online relocation acceptance scenario.
+#
+#   east        old East backend container, own east-data volume (24 MiB seed)
+#   west        West backend container, own west-data volume; after migration
+#               it hosts BOTH stations on one entry (port 8080 inside)
+#   client-east load generator for the East station (switches to west after
+#               the access-config reload file is updated)
+#   client-west load generator for the West station
+#   seed-east / seed-west one-shot data initializers
+#   migrate     one-shot admin driver (run with `docker compose run`)
+#
+# The backends never mount each other's data directories.  The 4 MiB/s link cap
+# is applied application-side by migrate_admin (--rate 4MiB/s, token-bucket
+# pacing of the East bootstrap read); deploy/shape-link.sh shows an optional
+# real tc shaper.
+#
+# Bring the topology up:
+#   docker compose up -d --build
+# Run the migration (after the clients have been load-testing for ~10s):
+#   docker compose run --rm migrate
+# Then stop East and reload the East client endpoint:
+#   docker compose stop east
+#   cp deploy/config/access-east-after.json deploy/config/access-east.json  # watched
+# Observe client stats and verify via the West API:
+#   curl -s http://localhost:8082/api/v1/sites
+#   curl -s http://localhost:8082/api/v1/sites/east/receipts/bench-1/42
+
+name: publishdb-migration
+
+services:
+  seed-east:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: publishdb:latest
+    command: ["python", "/app/deploy/seed_station.py", "--site", "east",
+             "--data-dir", "/data"]
+    volumes:
+      - east-data:/data
+    restart: "no"
+
+  seed-west:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: publishdb:latest
+    command: ["python", "/app/deploy/seed_station.py", "--site", "west",
+             "--data-dir", "/data"]
+    volumes:
+      - west-data:/data
+    restart: "no"
+
+  east:
+    image: publishdb:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["--config", "/etc/publish/east.json"]
+    depends_on:
+      seed-east:
+        condition: service_completed_successfully
+    volumes:
+      - east-data:/data
+      - ./config/east.json:/etc/publish/east.json:ro
+    ports:
+      - "8081:8080"
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+
+  west:
+    image: publishdb:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["--config", "/etc/publish/west.json"]
+    depends_on:
+      seed-west:
+        condition: service_completed_successfully
+    volumes:
+      - west-data:/data
+      - ./config/west.json:/etc/publish/west.json:ro
+    ports:
+      - "8082:8080"
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+
+  client-east:
+    image: publishdb:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["python", "/app/deploy/load_client.py",
+               "--site", "east",
+               "--url", "http://east:8080",
+               "--reload-file", "/config/access-east.json",
+               "--rate", "5", "--duration", "0"]
+    depends_on:
+      - east
+      - west
+    volumes:
+      - ./config/access-east.json:/config/access-east.json:ro
+    restart: unless-stopped
+
+  client-west:
+    image: publishdb:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["python", "/app/deploy/load_client.py",
+               "--site", "west",
+               "--url", "http://west:8080",
+               "--rate", "5", "--duration", "0"]
+    depends_on:
+      - west
+    restart: unless-stopped
+
+  migrate:
+    image: publishdb:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    profiles: ["migrate"]
+    command: ["python", "/app/deploy/migrate_admin.py",
+              "--west", "http://west:8080",
+              "--source", "http://east:8080",
+              "--site", "east",
+              "--target-journal", "/data/sites/east/pub.log",
+              "--rate", "4MiB/s", "--settle", "1"]
+    depends_on:
+      - west
+      - east
+
+volumes:
+  east-data:
+  west-data:

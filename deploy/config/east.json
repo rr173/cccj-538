@@ -1,0 +1,10 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "sites": {
+    "east": {
+      "journal": "/data/east/pub.log",
+      "source_json": "/data/east/base.json"
+    }
+  }
+}
